@@ -12,6 +12,7 @@ from nanocct.BRepBuilderAPI import BRepBuilderAPI_Transform
 from nanocct.BRepGProp import BRepGProp
 from nanocct.gp import gp_Trsf, gp_Vec
 from nanocct.GProp import GProp_GProps
+from nanocct.NCollection import NCollection_List__TopoDS_Shape
 
 from .primitives import ConePrimitive, CylinderPrimitive, Primitive, SpherePrimitive
 from .synthetic import brep_to_mesh, sample_surface
@@ -24,31 +25,100 @@ def shape_volume(shape) -> float:
     return float(props.Mass())
 
 
-def _translated(shape, offset: float):
+def _translated(shape, offset: float, direction: tuple[float, float, float] = (0.577, 0.578, 0.577)):
     move = gp_Trsf()
-    move.SetTranslation(gp_Vec(0.577 * offset, 0.578 * offset, 0.577 * offset))
+    dx, dy, dz = direction
+    move.SetTranslation(gp_Vec(dx * offset, dy * offset, dz * offset))
     return BRepBuilderAPI_Transform(shape, move, True).Shape()
+
+
+def _solids_clearly_overlap(reference: bd.Shape, candidate: bd.Shape) -> bool:
+    """Fast sanity check detecting false-zero OCCT intersections on nearly identical solids."""
+    ra, rb = reference.bounding_box(), candidate.bounding_box()
+    if (
+        ra.max.X < rb.min.X
+        or rb.max.X < ra.min.X
+        or ra.max.Y < rb.min.Y
+        or rb.max.Y < ra.min.Y
+        or ra.max.Z < rb.min.Z
+        or rb.max.Z < ra.min.Z
+    ):
+        return False
+    mesh_a = brep_to_mesh(reference)
+    mesh_b = brep_to_mesh(candidate)
+    # Sample interior points of A slightly inward along negative face normals
+    centers = mesh_a.triangles_center
+    normals = mesh_a.face_normals
+    step = max(1, len(centers) // 48)
+    probes = centers[::step] - 0.1 * normals[::step]
+    in_a = mesh_a.contains(probes)
+    if not np.any(in_a):
+        return False
+    return bool(np.any(mesh_b.contains(probes[in_a])))
+
+
+def _boolean_volume(op_cls, a, b, fuzzy: float = 0.0) -> tuple[bool, float]:
+    op = op_cls()
+    args = NCollection_List__TopoDS_Shape()
+    args.Append(a)
+    tools = NCollection_List__TopoDS_Shape()
+    tools.Append(b)
+    op.SetArguments(args)
+    op.SetTools(tools)
+    if fuzzy > 0.0:
+        op.SetFuzzyValue(fuzzy)
+    op.Build()
+    if not op.IsDone() or op.HasErrors():
+        return False, 0.0
+    return True, shape_volume(op.Shape())
 
 
 def brep_iou(reference: bd.Shape, candidate: bd.Shape) -> float:
     """``vol(ref & rec) / vol(ref + rec)`` from exact boolean operations.
 
-    OpenCASCADE booleans between nearly coincident solids occasionally fail silently, so the
-    intersection is checked against two independent results: the union (inclusion-exclusion)
-    and the difference ``ref - rec``.  If they disagree, the candidate is shifted by a few
-    micrometres at most to break the coincidence.  If no shift is consistent, raise.
+    OpenCASCADE booleans between nearly coincident solids occasionally fail silently (either
+    returning inconsistent volumes or degenerate disjoint results with ``common == 0``), so
+    the intersection is checked against union, difference, and a fast mesh overlap guard.
     """
     a = reference.wrapped
     volume_a = shape_volume(a)
-    for offset in (0.0, 2e-4, 1e-3, 5e-3):
-        b = _translated(candidate.wrapped, offset) if offset else candidate.wrapped
+    overlap_checked: bool | None = None
+    attempts = (
+        (0.0, (0.577, 0.578, 0.577), 0.0),
+        (2e-4, (0.577, 0.578, 0.577), 0.0),
+        (1e-3, (0.577, 0.578, 0.577), 0.0),
+        (5e-3, (0.577, 0.578, 0.577), 0.0),
+        (1.5e-2, (0.61, -0.53, 0.59), 1e-4),
+        (2.5e-2, (-0.49, 0.67, -0.56), 2e-4),
+    )
+    for offset, direction, fuzzy in attempts:
+        b = _translated(candidate.wrapped, offset, direction) if offset else candidate.wrapped
         volume_b = shape_volume(b)
-        common = shape_volume(BRepAlgoAPI_Common(a, b).Shape())
-        union = shape_volume(BRepAlgoAPI_Fuse(a, b).Shape())
-        difference = shape_volume(BRepAlgoAPI_Cut(a, b).Shape())
+        if fuzzy == 0.0:
+            common = shape_volume(BRepAlgoAPI_Common(a, b).Shape())
+            union = shape_volume(BRepAlgoAPI_Fuse(a, b).Shape())
+            difference = shape_volume(BRepAlgoAPI_Cut(a, b).Shape())
+            ok = True
+        else:
+            ok1, common = _boolean_volume(BRepAlgoAPI_Common, a, b, fuzzy)
+            ok2, union = _boolean_volume(BRepAlgoAPI_Fuse, a, b, fuzzy)
+            ok3, difference = _boolean_volume(BRepAlgoAPI_Cut, a, b, fuzzy)
+            ok = ok1 and ok2 and ok3
+        if not ok or union <= 0.0:
+            continue
         tol = 1e-3 * volume_a
-        if abs(union - (volume_a + volume_b - common)) < tol and abs(difference - (volume_a - common)) < tol:
-            return common / union
+        consistent = (
+            abs(union - (volume_a + volume_b - common)) < tol
+            and abs(difference - (volume_a - common)) < tol
+        )
+        if not consistent:
+            continue
+        if common <= 1e-6 * volume_a:
+            if overlap_checked is None:
+                overlap_checked = _solids_clearly_overlap(reference, candidate)
+            if overlap_checked:
+                continue
+        return common / union
     raise RuntimeError("OpenCASCADE booleans are inconsistent for this pair of solids")
 
 
